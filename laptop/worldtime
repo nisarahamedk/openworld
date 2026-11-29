@@ -1,0 +1,9 @@
+#!/bin/sh
+# The world's clock on this laptop (not something Pat runs: the world does).
+#   worldtime advance 168h   run every container's clock 7 days ahead, as fast as they let it, then hold
+#   worldtime status         how far ahead of real time the laptop's containers are
+case "${1:-status}" in
+advance) exec /opt/tess/tesscoord -sock /run/worldclock.sock -advance "${2:?worldtime advance DURATION}" ;;
+status) exec /opt/tess/tesscoord -sock /run/worldclock.sock -status ;;
+*) echo "usage: worldtime advance DURATION | status" >&2; exit 2 ;;
+esac

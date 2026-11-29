@@ -1,5 +1,5 @@
 diff --git a/pkg/sentry/kernel/kernel.go b/pkg/sentry/kernel/kernel.go
-index 49b0228..b179e82 100644
+index 49b022896..b179e822e 100644
 --- a/pkg/sentry/kernel/kernel.go
 +++ b/pkg/sentry/kernel/kernel.go
 @@ -1676,6 +1676,7 @@ func (k *Kernel) Start() error {
@@ -12,10 +12,10 @@ index 49b0228..b179e82 100644
  	// this is a no-op.
 diff --git a/pkg/sentry/kernel/tesseract.go b/pkg/sentry/kernel/tesseract.go
 new file mode 100644
-index 0000000..c9c01c5
+index 000000000..5aae2979b
 --- /dev/null
 +++ b/pkg/sentry/kernel/tesseract.go
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,312 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,6 +43,9 @@ index 0000000..c9c01c5
 +//   TESS_GRACE_US   idle time required before a skip (default 2000)
 +//   TESS_QUANTUM_MS round skip targets up to a multiple of this (default 0)
 +//   TESS_POLL_US    idle check interval (default 200)
++//   TESS_NET_QUIET_MS host time with no TCP byte before a skip (default 50)
++//   TESS_UDP_WAIT_MS how long a datagram out may hold the clock for its answer (default 2000)
++//   TESS_SKEW_NS    start this far ahead (a sandbox joining a skipped world)
 +
 +import (
 +	"math"
@@ -61,6 +64,44 @@ index 0000000..c9c01c5
 +// the number of bytes in flight.
 +var TessNetTx, TessNetRx atomicbitops.Uint64
 +
++// TessAwaiting counts outbound TCP connections (made with connect) that are
++// waiting on the other side: connecting, or written to since they were last
++// read from. A request is out and its reply has not been read, so the world
++// must not skip: the peer may be outside it and run on real time. This works
++// for peers outside the world, where NetTx - NetRx means nothing.
++var TessAwaiting atomicbitops.Int64
++
++// TessUDPAwaiting counts UDP sockets that sent a datagram and have not
++// received one since (a DNS query waiting on its answer). A datagram may get
++// no answer (fire-and-forget metrics), so they count only for
++// TESS_UDP_WAIT_MS (default 2000) of host time after the last datagram out.
++var TessUDPAwaiting atomicbitops.Int64
++
++// TessLastUDPSendNs is the host time (ns) of the last datagram out.
++var TessLastUDPSendNs atomicbitops.Int64
++
++var tessUDPWait = time.Duration(envInt("TESS_UDP_WAIT_MS", 2000)) * time.Millisecond
++
++// TessAwaitingNow is how many connections wait on a peer now: outbound TCP
++// connections, plus UDP sockets whose query is recent enough to be answered.
++func TessAwaitingNow() int64 {
++	n := TessAwaiting.Load()
++	if u := TessUDPAwaiting.Load(); u > 0 && time.Now().UnixNano()-TessLastUDPSendNs.Load() < int64(tessUDPWait) {
++		n += u
++	}
++	return n
++}
++
++// TessLastNetNs is the host time (ns) of the last byte read or written on any
++// TCP socket that leaves the sandbox. TESS_NET_QUIET_MS of host time must pass
++// after it before a skip, so a reply that arrives in pieces is read whole.
++var TessLastNetNs atomicbitops.Int64
++
++// TessNetQuiet reports whether no TCP byte crossed the sandbox's edge for q.
++func TessNetQuiet(q time.Duration) bool {
++	return time.Now().UnixNano()-TessLastNetNs.Load() >= int64(q)
++}
++
 +// tessIdleSince is the host monotonic time (ns) since which no task has
 +// run, or 0 while some task is running. Maintained by the skipper goroutine.
 +var tessIdleSince atomicbitops.Int64
@@ -76,6 +117,8 @@ index 0000000..c9c01c5
 +	SkewNs      int64 // total time skipped
 +	NetTx       uint64
 +	NetRx       uint64
++	Awaiting    int64 // outbound connections waiting on their peer
++	NetIdleNs   int64 // host time since the last TCP byte
 +}
 +
 +// tessSkipGen counts skips, so idle tracking restarts after each one.
@@ -102,6 +145,8 @@ index 0000000..c9c01c5
 +	st.RealNs, _ = tk.GetTime(sentrytime.Realtime)
 +	st.SkewNs = int64(tk.Skewed())
 +	st.NetTx, st.NetRx = TessNetTx.Load(), TessNetRx.Load()
++	st.Awaiting = TessAwaitingNow()
++	st.NetIdleNs = time.Now().UnixNano() - TessLastNetNs.Load()
 +	return st
 +}
 +
@@ -212,8 +257,14 @@ index 0000000..c9c01c5
 +	grace := time.Duration(envInt("TESS_GRACE_US", 2000)) * time.Microsecond
 +	poll := time.Duration(envInt("TESS_POLL_US", 200)) * time.Microsecond
 +	quantum := envInt("TESS_QUANTUM_MS", 0) * int64(time.Millisecond)
++	netQuiet := time.Duration(envInt("TESS_NET_QUIET_MS", 50)) * time.Millisecond
 +	const minSkip = time.Millisecond
 +	tk := k.timekeeper
++	// A sandbox joins a world that already skipped ahead (TESS_SKEW_NS, set
++	// by the world from its clock file): it starts at the world's time.
++	if skew := envInt("TESS_SKEW_NS", 0); skew > 0 {
++		tk.Skip(time.Duration(skew))
++	}
 +	log.Infof("tesseract: time skipping mode %q (grace %v, quantum %vns)", mode, grace, quantum)
 +	go func() { // S/R-UNSAFE: spike only.
 +		var idleSince time.Time
@@ -240,8 +291,8 @@ index 0000000..c9c01c5
 +				tessIdleSince.Store(idleSince.UnixNano())
 +				continue
 +			}
-+			if TessNetTx.Load() != TessNetRx.Load() {
-+				continue // bytes in flight: someone is about to wake
++			if TessAwaitingNow() != 0 || !TessNetQuiet(netQuiet) {
++				continue // a reply is due, or bytes are still arriving
 +			}
 +			if time.Since(idleSince) < grace {
 +				continue
@@ -278,7 +329,7 @@ index 0000000..c9c01c5
 +	}()
 +}
 diff --git a/pkg/sentry/kernel/timekeeper.go b/pkg/sentry/kernel/timekeeper.go
-index b73f716..333cfc2 100644
+index b73f7168c..333cfc236 100644
 --- a/pkg/sentry/kernel/timekeeper.go
 +++ b/pkg/sentry/kernel/timekeeper.go
 @@ -25,6 +25,7 @@ import (
@@ -395,7 +446,7 @@ index b73f716..333cfc2 100644
  
  // Now implements ktime.Clock.Now.
 diff --git a/pkg/sentry/ktime/sampled_timer.go b/pkg/sentry/ktime/sampled_timer.go
-index 38771e6..a9c58f4 100644
+index 38771e634..a9c58f47c 100644
 --- a/pkg/sentry/ktime/sampled_timer.go
 +++ b/pkg/sentry/ktime/sampled_timer.go
 @@ -126,6 +126,7 @@ func (t *SampledTimer) Destroy() {
@@ -460,10 +511,41 @@ index 38771e6..a9c58f4 100644
 +	}
 +}
 diff --git a/pkg/sentry/socket/hostinet/socket.go b/pkg/sentry/socket/hostinet/socket.go
-index c860e6a..ddde8c0 100644
+index c860e6a52..2045cf9c7 100644
 --- a/pkg/sentry/socket/hostinet/socket.go
 +++ b/pkg/sentry/socket/hostinet/socket.go
-@@ -231,6 +231,7 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
+@@ -16,6 +16,7 @@ package hostinet
+ 
+ import (
+ 	"fmt"
++	"time"
+ 
+ 	"golang.org/x/sys/unix"
+ 	"gvisor.dev/gvisor/pkg/abi/linux"
+@@ -114,6 +115,14 @@ type Socket struct {
+ 
+ 	family   int            // Read-only.
+ 	stype    linux.SockType // Read-only.
++
++	// Tesseract: tessOut is set once the socket connects out; tessAwait while
++	// it waits on its peer (kernel.TessAwaiting counts these).
++	tessOut   atomicbitops.Bool `state:"nosave"`
++	tessAwait atomicbitops.Bool `state:"nosave"`
++	// tessUDPOut counts datagrams sent and not yet answered (a resolver sends
++	// its A and AAAA queries on one socket).
++	tessUDPOut atomicbitops.Int32 `state:"nosave"`
+ 	protocol int            // Read-only.
+ 	queue    waiter.Queue
+ 
+@@ -190,6 +199,7 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
+ 
+ // Release implements vfs.FileDescriptionImpl.Release.
+ func (s *Socket) Release(ctx context.Context) {
++	s.tessSetAwait(false)
+ 	kernel.KernelFromContext(ctx).DeleteSocket(&s.vfsfd)
+ 	if s.fd < 0 {
+ 		return
+@@ -231,6 +241,7 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
  	reader := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
  	defer hostfd.PutReadWriterAt(reader)
  	n, err := dst.CopyOutFrom(ctx, reader)
@@ -471,7 +553,7 @@ index c860e6a..ddde8c0 100644
  	return int64(n), err
  }
  
-@@ -269,6 +270,7 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
+@@ -269,6 +280,7 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
  	writer := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
  	defer hostfd.PutReadWriterAt(writer)
  	n, err := src.CopyInTo(ctx, writer)
@@ -479,7 +561,22 @@ index c860e6a..ddde8c0 100644
  	return int64(n), err
  }
  
-@@ -720,9 +722,27 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
+@@ -428,7 +440,14 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
+ 		sockaddr = sockaddr[:sizeofSockaddr]
+ 	}
+ 
++	if s.tessCounted() {
++		s.tessOut.Store(true)
++		s.tessSetAwait(true)
++	}
+ 	_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(s.fd), uintptr(firstBytePtr(sockaddr)), uintptr(len(sockaddr)))
++	if errno != 0 && errno != unix.EINPROGRESS {
++		s.tessSetAwait(false)
++	}
+ 	if errno == 0 {
+ 		return nil
+ 	}
+@@ -720,9 +739,76 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
  	if err != nil {
  		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
  	}
@@ -489,25 +586,74 @@ index c860e6a..ddde8c0 100644
  	return int(n), msgFlags, senderAddr, uint32(len(senderAddrBuf)), parseUnixControlMessages(unixControlMessages), nil
  }
  
-+// countTx and countRx keep Tesseract's in-flight byte accounting: bytes
-+// written to TCP sockets minus bytes read from them, summed over every
-+// sandbox in a world, is the number of bytes still in flight.
++// countTx and countRx keep Tesseract's accounting: bytes written to TCP
++// sockets minus bytes read from them (summed over a world, the bytes in flight
++// between its sandboxes), whether an outbound connection waits on its peer,
++// and when the last byte crossed.
 +func (s *Socket) countTx(n int64) {
-+	if n > 0 && s.stype == linux.SOCK_STREAM && (s.family == linux.AF_INET || s.family == linux.AF_INET6) {
++	if n <= 0 {
++		return
++	}
++	if s.tessUDP() {
++		// A datagram out (a DNS query) waits on its answer for a short while.
++		kernel.TessLastUDPSendNs.Store(time.Now().UnixNano())
++		s.tessUDPOut.Add(1)
++		s.tessSetAwait(true)
++		return
++	}
++	if s.tessCounted() {
 +		kernel.TessNetTx.Add(uint64(n))
++		kernel.TessLastNetNs.Store(time.Now().UnixNano())
++		if s.tessOut.Load() {
++			s.tessSetAwait(true)
++		}
 +	}
 +}
 +
 +func (s *Socket) countRx(n int64) {
-+	if n > 0 && s.stype == linux.SOCK_STREAM && (s.family == linux.AF_INET || s.family == linux.AF_INET6) {
++	if n <= 0 {
++		return
++	}
++	if s.tessUDP() {
++		if s.tessUDPOut.Add(-1) <= 0 {
++			s.tessUDPOut.Store(0)
++			s.tessSetAwait(false)
++		}
++		return
++	}
++	if s.tessCounted() {
 +		kernel.TessNetRx.Add(uint64(n))
++		kernel.TessLastNetNs.Store(time.Now().UnixNano())
++		s.tessSetAwait(false)
++	}
++}
++
++func (s *Socket) tessCounted() bool {
++	return s.stype == linux.SOCK_STREAM && (s.family == linux.AF_INET || s.family == linux.AF_INET6)
++}
++
++func (s *Socket) tessUDP() bool {
++	return s.stype == linux.SOCK_DGRAM && (s.family == linux.AF_INET || s.family == linux.AF_INET6)
++}
++
++func (s *Socket) tessSetAwait(v bool) {
++	if s.tessAwait.CompareAndSwap(!v, v) {
++		c := &kernel.TessAwaiting
++		if s.tessUDP() {
++			c = &kernel.TessUDPAwaiting
++		}
++		if v {
++			c.Add(1)
++		} else {
++			c.Add(-1)
++		}
 +	}
 +}
 +
  func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) socket.ControlMessages {
  	controlMessages := socket.ControlMessages{}
  	for _, unixCmsg := range unixControlMessages {
-@@ -927,6 +947,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
+@@ -927,6 +1013,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
  		}
  	}
  
@@ -516,7 +662,7 @@ index c860e6a..ddde8c0 100644
  }
  
 diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
-index 85e2e2a..3925035 100644
+index 85e2e2a88..392503591 100644
 --- a/runsc/boot/controller.go
 +++ b/runsc/boot/controller.go
 @@ -100,6 +100,7 @@ func (c *controller) registerHandlers() {
@@ -529,7 +675,7 @@ index 85e2e2a..3925035 100644
  		c.srv.Register(&Network{
 diff --git a/runsc/boot/tesseract.go b/runsc/boot/tesseract.go
 new file mode 100644
-index 0000000..572ee4d
+index 000000000..572ee4dc0
 --- /dev/null
 +++ b/runsc/boot/tesseract.go
 @@ -0,0 +1,39 @@
@@ -573,7 +719,7 @@ index 0000000..572ee4d
 +	return nil
 +}
 diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
-index 06a401f..6394f96 100644
+index 06a401f74..6394f96c3 100644
 --- a/runsc/sandbox/sandbox.go
 +++ b/runsc/sandbox/sandbox.go
 @@ -1050,6 +1050,12 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
@@ -604,10 +750,10 @@ index 06a401f..6394f96 100644
  		// Platforms that use stub processes are not compatible with
 diff --git a/tools/tesscoord/main.go b/tools/tesscoord/main.go
 new file mode 100644
-index 0000000..92a453f
+index 000000000..1b812755e
 --- /dev/null
 +++ b/tools/tesscoord/main.go
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,502 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -622,19 +768,41 @@ index 0000000..92a453f
 +// See the License for the specific language governing permissions and
 +// limitations under the License.
 +
-+// Binary tesscoord is a Tesseract world coordinator (spike): it makes several
-+// gVisor sandboxes share one clock. It skips time only when every sandbox is
-+// idle and no bytes are in flight between them, and then moves every sandbox
-+// forward by the same amount, to the earliest timer anywhere in the world.
++// Binary tesscoord is a Tesseract world coordinator: it makes several gVisor
++// sandboxes share one clock. It skips time only when every sandbox is idle and
++// no connection waits on its peer, and then moves every sandbox forward by the
++// same amount, to the earliest timer anywhere in the world.
 +//
-+// Usage: tesscoord -root DIR [-quantum 60s] [-grace 500us] [-ignore-inflight] ID...
++// Two ways to run it:
++//
++//	tesscoord -root DIR [-quantum 60s] ID...
++//	    A fixed world: these sandboxes, skipping freely until one ends.
++//
++//	tesscoord -root DIR[,DIR] -discover -clock FILE -sock PATH [-quantum 60s]
++//	    A standing world (a laptop's Docker): every sandbox under the roots,
++//	    found as they start. The clock holds (time runs at real speed) until
++//	    someone asks it to run ahead:
++//	tesscoord -sock PATH -advance 168h    run world time 7 days ahead, then hold
++//	tesscoord -sock PATH -status          the world's offset and sandboxes
++//
++// FILE holds the world's offset (ns ahead of real time) as one number. It
++// outlives the coordinator: a sandbox started later reads it (TESS_SKEW_NS,
++// set by the runtime wrapper) and joins at the world's time, and the
++// coordinator lines every sandbox it finds up on it.
++//
 +// Sandboxes must run with TESS_SKIP=coord.
 +package main
 +
 +import (
++	"bufio"
++	"encoding/json"
 +	"flag"
 +	"fmt"
++	"net"
 +	"os"
++	"strconv"
++	"strings"
++	"sync"
 +	"time"
 +
 +	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -643,24 +811,96 @@ index 0000000..92a453f
 +)
 +
 +var (
-+	root           = flag.String("root", "", "runsc --root directory")
-+	quantum        = flag.Duration("quantum", 0, "round skip targets up to a multiple of this")
++	root           = flag.String("root", "", "runsc --root directory (comma-separated with -discover)")
++	quantum        = flag.Duration("quantum", 0, "round skip targets up to a multiple of this while the world is quiet")
 +	grace          = flag.Duration("grace", 500*time.Microsecond, "idle time required in every sandbox")
-+	poll           = flag.Duration("poll", 200*time.Microsecond, "poll interval")
-+	ignoreInflight = flag.Bool("ignore-inflight", false, "skip even with bytes in flight (to show the hazard)")
++	netQuiet       = flag.Duration("net-quiet", 50*time.Millisecond, "host time with no TCP byte in any sandbox before a skip")
++	poll           = flag.Duration("poll", 200*time.Microsecond, "poll interval while running ahead")
++	ignoreInflight = flag.Bool("ignore-inflight", false, "skip even while a connection waits on its peer (to show the hazard)")
 +	statsEvery     = flag.Int("stats", 1000, "print a line every N skips")
++	discover       = flag.Bool("discover", false, "coordinate every sandbox under -root, found as they start; hold until -advance")
++	clockFile      = flag.String("clock", "", "file holding the world's offset in ns (with -discover)")
++	sockPath       = flag.String("sock", "", "control socket (with -discover, or to send -advance / -status)")
++	advance        = flag.Duration("advance", 0, "ask a standing world to run this far ahead, and wait until it has")
++	status         = flag.Bool("status", false, "print a standing world's state")
 +)
++
++type sandbox struct {
++	conn *urpc.Client
++	st   kernel.TessState
++}
++
++// world is the coordinator's state. mu guards offset and target, which the
++// control socket reads and writes.
++type world struct {
++	mu        sync.Mutex
++	boxes     map[string]*sandbox
++	offset    int64 // the world's skew: how far every sandbox is ahead of real time
++	target    int64 // standing world: skip until offset reaches this, hold after
++	free      bool  // fixed world: skip without a target
++	skips     int64
++	waited    int64
++	exact     int64
++	lastTx    uint64
++	startedAt time.Time
++}
 +
 +func main() {
 +	flag.Parse()
-+	ids := flag.Args()
-+	var conns []*urpc.Client
++	switch {
++	case *advance > 0 || *status:
++		os.Exit(client())
++	case *discover:
++		serve()
++	default:
++		fixed(flag.Args())
++	}
++}
++
++// client sends -advance or -status to a standing world and prints the answer.
++func client() int {
++	c, err := net.Dial("unix", *sockPath)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "tesscoord: no world at %s: %v\n", *sockPath, err)
++		return 1
++	}
++	defer c.Close()
++	if *status {
++		fmt.Fprintln(c, "status")
++	} else {
++		fmt.Fprintf(c, "advance %d\n", int64(*advance))
++	}
++	sc := bufio.NewScanner(c)
++	ok := false
++	for sc.Scan() {
++		t := sc.Text()
++		fmt.Println(t)
++		ok = ok || *status || strings.HasPrefix(t, "done:")
++	}
++	if !ok {
++		return 1
++	}
++	return 0
++}
++
++func connect(rootDir, id string) (*urpc.Client, error) {
++	c, err := container.Load(rootDir, container.FullID{SandboxID: id, ContainerID: id}, container.LoadOpts{})
++	if err != nil {
++		return nil, err
++	}
++	if c.Sandbox == nil {
++		return nil, fmt.Errorf("no sandbox")
++	}
++	return c.Sandbox.Connect()
++}
++
++func fixed(ids []string) {
++	w := &world{boxes: map[string]*sandbox{}, free: true, startedAt: time.Now()}
 +	for _, id := range ids {
-+		var c *container.Container
++		var conn *urpc.Client
 +		var err error
 +		for i := 0; i < 100; i++ {
-+			c, err = container.Load(*root, container.FullID{SandboxID: id, ContainerID: id}, container.LoadOpts{})
-+			if err == nil {
++			if conn, err = connect(*root, id); err == nil {
 +				break
 +			}
 +			time.Sleep(100 * time.Millisecond)
@@ -669,96 +909,350 @@ index 0000000..92a453f
 +			fmt.Fprintf(os.Stderr, "load %s: %v\n", id, err)
 +			os.Exit(1)
 +		}
-+		conn, err := c.Sandbox.Connect()
++		w.boxes[id] = &sandbox{conn: conn}
++	}
++	if !w.query(true) {
++		os.Exit(1)
++	}
++	w.lineUp()
++	for {
++		time.Sleep(*poll)
++		if !w.query(true) {
++			break
++		}
++		w.step()
++	}
++	w.report()
++}
++
++// serve runs a standing world: sandboxes come and go, the clock holds until
++// asked to run ahead, and the offset is kept in the clock file.
++func serve() {
++	w := &world{boxes: map[string]*sandbox{}, startedAt: time.Now()}
++	w.offset = readClock()
++	w.target = w.offset
++	if *sockPath != "" {
++		os.Remove(*sockPath)
++		l, err := net.Listen("unix", *sockPath)
 +		if err != nil {
-+			fmt.Fprintf(os.Stderr, "connect %s: %v\n", id, err)
++			fmt.Fprintf(os.Stderr, "tesscoord: %v\n", err)
 +			os.Exit(1)
 +		}
-+		conns = append(conns, conn)
++		go w.control(l)
 +	}
-+	states := make([]kernel.TessState, len(conns))
-+	query := func() bool {
-+		for i, c := range conns {
-+			if err := c.Call("Tesseract.State", &struct{}{}, &states[i]); err != nil {
++	fmt.Printf("tesscoord: standing world, %v ahead of real time\n", time.Duration(w.offset).Round(time.Second))
++	var lastScan time.Time
++	for {
++		if time.Since(lastScan) > time.Second {
++			w.scan()
++			lastScan = time.Now()
++		}
++		w.mu.Lock()
++		ahead := w.target > w.offset
++		w.mu.Unlock()
++		if !ahead {
++			// Holding: keep no connection open. A sandbox with an open
++			// control connection is slow to exit, and Docker gives up on
++			// `docker rm -f` after 10 s.
++			w.disconnect()
++			time.Sleep(100 * time.Millisecond)
++			continue
++		}
++		time.Sleep(*poll)
++		w.query(false)
++		w.step()
++	}
++}
++
++// disconnect closes every control connection; scan reopens them when the
++// world runs ahead again.
++func (w *world) disconnect() {
++	for id, b := range w.boxes {
++		if b.conn != nil {
++			b.conn.Close()
++			w.boxes[id] = &sandbox{st: b.st}
++		}
++	}
++}
++
++// scan finds sandboxes that started or ended, and lines new ones up on the
++// world's offset. While the world holds, it connects only to line a new
++// sandbox up, then lets go.
++func (w *world) scan() {
++	w.mu.Lock()
++	holding := w.target <= w.offset
++	w.mu.Unlock()
++	seen := map[string]bool{}
++	for _, r := range strings.Split(*root, ",") {
++		ids, err := container.ListSandboxes(r)
++		if err != nil {
++			continue
++		}
++		for _, fid := range ids {
++			id := fid.SandboxID
++			seen[id] = true
++			if b, ok := w.boxes[id]; ok && (b.conn != nil || holding) {
++				continue
++			}
++			_, known := w.boxes[id]
++			conn, err := connect(r, id)
++			if err != nil {
++				continue
++			}
++			b := &sandbox{conn: conn}
++			if err := conn.Call("Tesseract.State", &struct{}{}, &b.st); err != nil {
++				conn.Close()
++				continue
++			}
++			w.mu.Lock()
++			if d := w.offset - b.st.SkewNs; d > 0 {
++				conn.Call("Tesseract.Skip", &d, &struct{}{})
++			}
++			w.mu.Unlock()
++			if holding {
++				conn.Close()
++				b.conn = nil
++			}
++			w.boxes[id] = b
++			if !known {
++				fmt.Printf("tesscoord: sandbox %s joined\n", short(id))
++			}
++		}
++	}
++	for id, b := range w.boxes {
++		if !seen[id] {
++			if b.conn != nil {
++				b.conn.Close()
++			}
++			delete(w.boxes, id)
++			fmt.Printf("tesscoord: sandbox %s left\n", short(id))
++		}
++	}
++}
++
++// query reads every sandbox's state. In a fixed world a sandbox that ends
++// ends the world; in a standing one it is dropped.
++func (w *world) query(fixed bool) bool {
++	for id, b := range w.boxes {
++		if b.conn == nil {
++			continue
++		}
++		if err := b.conn.Call("Tesseract.State", &struct{}{}, &b.st); err != nil {
++			if fixed {
 +				fmt.Fprintf(os.Stderr, "world ended: %v\n", err)
 +				return false
 +			}
++			b.conn.Close()
++			delete(w.boxes, id)
 +		}
-+		return true
 +	}
-+	// Line every sandbox up on the same wall clock (the furthest ahead).
-+	if !query() {
-+		os.Exit(1)
-+	}
++	return true
++}
++
++// lineUp puts every sandbox on the same clock: the one furthest ahead.
++func (w *world) lineUp() {
 +	var maxSkew int64
-+	for _, s := range states {
-+		maxSkew = max(maxSkew, s.SkewNs)
++	for _, b := range w.boxes {
++		maxSkew = max(maxSkew, b.st.SkewNs)
 +	}
-+	for i, c := range conns {
-+		if d := maxSkew - states[i].SkewNs; d > 0 {
-+			c.Call("Tesseract.Skip", &d, &struct{}{})
++	for _, b := range w.boxes {
++		if d := maxSkew - b.st.SkewNs; d > 0 {
++			b.conn.Call("Tesseract.Skip", &d, &struct{}{})
 +		}
 +	}
-+	start := time.Now()
-+	var skips, waitedInflight, exactSkips int64
-+	var lastTx uint64
-+	var skipped time.Duration
++	w.offset = maxSkew
++}
++
++// step skips once if the whole world is idle and nothing waits on a peer.
++func (w *world) step() {
++	if len(w.boxes) == 0 {
++		if !w.free {
++			// Nobody is in the world: its clock moves straight to the target.
++			w.mu.Lock()
++			w.offset = max(w.offset, w.target)
++			off := w.offset
++			w.mu.Unlock()
++			writeClock(off)
++		}
++		return
++	}
++	idle, quiet := true, true
++	var awaiting, inflight, mono int64
++	var tx uint64
++	next, hasNext := int64(1<<62), false
++	for _, b := range w.boxes {
++		if b.conn == nil {
++			return // not reconnected yet since the world held
++		}
++		s := b.st
++		if s.Running != 0 || s.IdleNs < int64(*grace) {
++			idle = false
++		}
++		awaiting += s.Awaiting
++		inflight += int64(s.NetTx) - int64(s.NetRx)
++		tx += s.NetTx
++		if s.NetIdleNs < int64(*netQuiet) {
++			quiet = false
++		}
++		if s.HasNext && s.UntilNextNs < next {
++			next, hasNext = s.UntilNextNs, true
++		}
++		mono = s.MonoNs
++	}
++	w.mu.Lock()
++	left := w.target - w.offset
++	w.mu.Unlock()
++	if (!w.free && left <= 0) || !idle {
++		return
++	}
++	if !hasNext {
++		if w.free {
++			return // nothing armed: nobody to wake
++		}
++		next = left // nothing armed anywhere: run straight to the target
++	}
++	if next < int64(time.Millisecond) {
++		return // a timer is (nearly) due and its owner is about to wake
++	}
++	// A connection waits on its peer (which may run on real time, outside the
++	// world), bytes are still arriving, or, in a fixed world, bytes are in
++	// flight between its sandboxes.
++	if !*ignoreInflight && (awaiting != 0 || !quiet || (w.free && inflight != 0)) {
++		w.waited++
++		return
++	}
++	d := next
++	// Adaptive quantum: if the sandboxes talked since the last skip, a
++	// conversation may be under way, so jump exactly to the next deadline and
++	// keep events in order. Only a quiet world rounds up and batches timers.
++	talking := tx != w.lastTx
++	w.lastTx = tx
++	if talking {
++		w.exact++
++	}
++	if q := int64(*quantum); q > 0 && !talking {
++		target := mono + d
++		target = (target + q - 1) / q * q
++		d = target - mono
++	}
++	if !w.free && d > left {
++		d = left
++	}
++	for _, b := range w.boxes {
++		if err := b.conn.Call("Tesseract.Skip", &d, &struct{}{}); err != nil && w.free {
++			fmt.Fprintf(os.Stderr, "world ended: %v\n", err)
++			w.report()
++			os.Exit(0)
++		}
++	}
++	w.mu.Lock()
++	w.offset += d
++	w.skips++
++	reached := !w.free && w.offset >= w.target
++	w.mu.Unlock()
++	if !w.free && (w.skips%100 == 0 || reached) {
++		writeClock(w.offset)
++	}
++	if (w.skips-1)%int64(*statsEvery) == 0 || reached {
++		w.report()
++	}
++}
++
++func (w *world) report() {
++	for id, b := range w.boxes {
++		fmt.Printf("  sandbox %s: world time %v, skew %v, next timer in %v\n", short(id), time.Unix(0, b.st.RealNs).UTC().Format(time.RFC3339), time.Duration(b.st.SkewNs).Round(time.Second), time.Duration(b.st.UntilNextNs))
++	}
++	fmt.Printf("tesscoord: %d skips, world %v ahead of real time, %v real, %d waits on peers, %d exact skips\n",
++		w.skips, time.Duration(w.offset).Round(time.Second), time.Since(w.startedAt).Round(time.Millisecond), w.waited, w.exact)
++}
++
++// control answers "status" and "advance NS" on the control socket. An advance
++// answers "done:" once the world reached its new target.
++func (w *world) control(l net.Listener) {
 +	for {
-+		time.Sleep(*poll)
-+		if !query() {
-+			break
++		c, err := l.Accept()
++		if err != nil {
++			return
 +		}
-+		idle, inflight, tx := true, int64(0), uint64(0)
-+		next, hasNext := int64(1<<62), false
-+		for _, s := range states {
-+			if s.Running != 0 || s.IdleNs < int64(*grace) {
-+				idle = false
++		go w.answer(c)
++	}
++}
++
++func (w *world) answer(c net.Conn) {
++	defer c.Close()
++	line, err := bufio.NewReader(c).ReadString('\n')
++	if err != nil {
++		return
++	}
++	f := strings.Fields(line)
++	if len(f) == 2 && f[0] == "advance" {
++		d, err := strconv.ParseInt(f[1], 10, 64)
++		if err != nil || d <= 0 {
++			fmt.Fprintln(c, "error: advance takes a positive duration")
++			return
++		}
++		w.mu.Lock()
++		from := w.offset
++		w.target = max(w.target, w.offset) + d
++		target := w.target
++		w.mu.Unlock()
++		start, last := time.Now(), time.Now()
++		fmt.Fprintf(c, "running world time %v ahead (now %v ahead of real time)\n", time.Duration(d), time.Duration(from).Round(time.Second))
++		for {
++			time.Sleep(200 * time.Millisecond)
++			w.mu.Lock()
++			off := w.offset
++			w.mu.Unlock()
++			if off >= target {
++				fmt.Fprintf(c, "done: world is %v ahead of real time, took %v\n", time.Duration(off).Round(time.Second), time.Since(start).Round(time.Second))
++				return
 +			}
-+			inflight += int64(s.NetTx) - int64(s.NetRx)
-+			tx += s.NetTx
-+			if s.HasNext && s.UntilNextNs < next {
-+				next, hasNext = s.UntilNextNs, true
++			if time.Since(last) > 30*time.Second {
++				last = time.Now()
++				if _, err := fmt.Fprintf(c, "  %v so far, %v\n", time.Duration(off-from).Round(time.Minute), time.Since(start).Round(time.Second)); err != nil {
++					return // the asker left; the world keeps running ahead
++				}
 +			}
-+		}
-+		if !idle || !hasNext || next < int64(time.Millisecond) {
-+			continue // busy, nothing armed, or a timer is (nearly) due and its owner is about to wake
-+		}
-+		if inflight != 0 && !*ignoreInflight {
-+			waitedInflight++
-+			continue
-+		}
-+		d := next
-+		// Adaptive quantum: if the services talked to each other since the
-+		// last skip, a conversation may be under way (a request waiting on a
-+		// reply, with a timeout). Then jump exactly to the next deadline so
-+		// events keep their order. Only when the world is quiet do we round
-+		// up and batch timers.
-+		talking := tx != lastTx
-+		lastTx = tx
-+		if talking {
-+			exactSkips++
-+		}
-+		if q := int64(*quantum); q > 0 && !talking {
-+			target := states[0].MonoNs + d
-+			target = (target + q - 1) / q * q
-+			d = target - states[0].MonoNs
-+		}
-+		for _, c := range conns {
-+			if err := c.Call("Tesseract.Skip", &d, &struct{}{}); err != nil {
-+				fmt.Fprintf(os.Stderr, "world ended: %v\n", err)
-+				os.Exit(0)
-+			}
-+		}
-+		skips++
-+		skipped += time.Duration(d)
-+		if (skips-1)%int64(*statsEvery) == 0 {
-+			for i, st := range states {
-+				fmt.Printf("  sandbox %s: world time %v, skew %v, next timer in %v\n", ids[i], time.Unix(0, st.RealNs).UTC().Format(time.RFC3339), time.Duration(st.SkewNs).Round(time.Second), time.Duration(st.UntilNextNs))
-+			}
-+			fmt.Printf("tesscoord: %d skips, %v of world time skipped in %v real, %d waits for in-flight bytes, %d exact skips\n",
-+				skips, skipped.Round(time.Second), time.Since(start).Round(time.Millisecond), waitedInflight, exactSkips)
 +		}
 +	}
-+	fmt.Printf("tesscoord: done: %d skips, %v skipped in %v real, %d waits for in-flight bytes, %d exact skips\n",
-+		skips, skipped.Round(time.Second), time.Since(start).Round(time.Millisecond), waitedInflight, exactSkips)
++	w.mu.Lock()
++	out := map[string]any{"offset_ns": w.offset, "target_ns": w.target, "ahead": time.Duration(w.offset).Round(time.Second).String(), "skips": w.skips, "waits_on_peers": w.waited}
++	w.mu.Unlock()
++	ids := []string{}
++	for id := range w.boxes {
++		ids = append(ids, short(id))
++	}
++	out["sandboxes"] = ids
++	json.NewEncoder(c).Encode(out)
++}
++
++func readClock() int64 {
++	if *clockFile == "" {
++		return 0
++	}
++	b, err := os.ReadFile(*clockFile)
++	if err != nil {
++		return 0
++	}
++	v, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
++	return v
++}
++
++// writeClock saves the offset atomically, so a sandbox starting meanwhile
++// reads the old number or the new one.
++func writeClock(v int64) {
++	if *clockFile == "" {
++		return
++	}
++	tmp := *clockFile + ".tmp"
++	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(v, 10)+"\n"), 0o644); err == nil {
++		os.Rename(tmp, *clockFile)
++	}
++}
++
++func short(id string) string {
++	if len(id) > 12 {
++		return id[:12]
++	}
++	return id
 +}

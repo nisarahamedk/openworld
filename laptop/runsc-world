@@ -1,0 +1,7 @@
+#!/bin/sh
+# Docker's default runtime on the laptop: runsc on world time. A sandbox starts at the world's current offset
+# (the clock file), and the coordinator (tesscoord, started by entrypoint.sh) moves it with the rest of the world.
+# --network=host: gVisor uses the container's own network namespace (Docker's bridge), so it counts every TCP
+# connection that waits on a peer outside the world. --host-uds=all: containers may use Docker's socket.
+export TESS_SKIP=coord TESS_SKEW_NS="$(cat /var/lib/worldclock/offset_ns 2>/dev/null || echo 0)"
+exec /opt/tess/runsc --network=host --host-uds=all "$@"

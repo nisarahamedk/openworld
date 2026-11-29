@@ -1,0 +1,38 @@
+# The world laptop as a pod: privileged (it runs Docker and gVisor), its disk on a volume so a frozen world keeps
+# what Pat installed. deploy.sh fills in IMAGE and PULL_SECRET.
+apiVersion: v1
+kind: Namespace
+metadata: { name: laptop }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: disk, namespace: laptop }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 60Gi } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: laptop, namespace: laptop }
+spec:
+  serviceName: laptop
+  replicas: 1
+  selector: { matchLabels: { app: laptop } }
+  template:
+    metadata: { labels: { app: laptop } }
+    spec:
+      hostname: pat-laptop
+      imagePullSecrets: [{ name: PULL_SECRET }]
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: laptop
+          image: IMAGE
+          securityContext: { privileged: true }
+          resources: { requests: { cpu: "1", memory: 2Gi }, limits: { memory: 12Gi } }
+          volumeMounts:
+            - { name: disk, mountPath: /var/lib/docker, subPath: docker }
+            - { name: disk, mountPath: /home/pat, subPath: home }
+            - { name: disk, mountPath: /var/lib/worldclock, subPath: worldclock }
+          readinessProbe: { exec: { command: [docker, info] }, periodSeconds: 10 }
+      volumes:
+        - { name: disk, persistentVolumeClaim: { claimName: disk } }

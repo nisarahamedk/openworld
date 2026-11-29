@@ -33,9 +33,15 @@ yes. The code is proof-of-concept quality.
    period (default 2 ms).
 4. **Skipping.** Add the gap to `skew`, rewrite the vDSO page, and tell every
    timer to re-check. The owner of the earliest timer wakes up.
-5. **Bytes in flight.** TCP bytes written minus bytes read, counted at the
-   sandbox's host sockets. If any are in flight, someone is about to wake, so
-   the engine doesn't skip.
+5. **Waiting on a peer.** An outbound TCP connection (made with `connect`)
+   waits on its peer while it is connecting, and after a write until it next
+   reads. While any connection waits, or a TCP byte crossed the sandbox's edge
+   in the last `TESS_NET_QUIET_MS` (default 50) of host time, the engine
+   doesn't skip. This works for peers outside the world (a code host, a model
+   API) that keep real time. Between sandboxes of one world, the coordinator
+   also checks TCP bytes written minus bytes read. A UDP datagram out (a DNS
+   query) holds the clock until an answer arrives, or for at most
+   `TESS_UDP_WAIT_MS` (default 2000) of host time.
 6. **Quantum (optional).** Round skip targets up to a multiple of Q, so chatty
    timers (Redis's 10 per second, Python's 0.5 s server poll) share one
    wake-up. It is **adaptive**: while services are talking to each other,
@@ -44,10 +50,16 @@ yes. The code is proof-of-concept quality.
 7. **Fork.** gVisor's own `runsc checkpoint` / `runsc restore`. The patch
    makes a restored sandbox resume at exactly the world time it was saved at.
    By default Linux lets wall time jump forward on restore.
-8. **Many sandboxes, one clock.** With `TESS_SKIP=coord`, a sandbox doesn't
+8. **Joining late.** `TESS_SKEW_NS` starts a sandbox that far ahead, so a
+   container started after the world skipped joins at the world's time.
+9. **Many sandboxes, one clock.** With `TESS_SKIP=coord`, a sandbox doesn't
    skip on its own. `tesscoord` reads every sandbox's state (idle, next
    deadline, bytes sent and received) over runsc's control socket. When all
    are idle and nothing is in flight, it skips all of them by the same amount.
+   With `-discover` it is a standing world: it finds every sandbox under the
+   runsc roots as they start, holds the clock until asked
+   (`tesscoord -sock S -advance 168h`), and keeps the offset in a file. The
+   world laptop ([laptop/](../../laptop)) runs it this way under Docker.
 
 Settings, as environment variables on `runsc`:
 
@@ -58,6 +70,9 @@ Settings, as environment variables on `runsc`:
 | `TESS_QUANTUM_MS` | Quantum in ms (default 0 = exact) |
 | `TESS_GRACE_US` | Idle time required before a skip, in µs (default 2000) |
 | `TESS_FREEZE=1` | Keep world time across restore without skipping |
+| `TESS_NET_QUIET_MS` | Host time with no TCP byte before a skip (default 50) |
+| `TESS_UDP_WAIT_MS` | How long a datagram out may hold the clock for its answer (default 2000) |
+| `TESS_SKEW_NS` | Start this far ahead of real time |
 
 ## Results (2026-11-12, cloud container, 4 vCPU, no `/dev/kvm`, systrap platform)
 
