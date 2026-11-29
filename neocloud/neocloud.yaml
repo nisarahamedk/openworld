@@ -1,0 +1,136 @@
+# Small Parcel, a neocloud company, in a world cluster (namespace neocloud): its product on the Workers twin, its
+# "managed" Postgres and object storage (R2's stand-in), and the one VM it runs OpenFactory on. seed.sh fills in the
+# Secrets and the twin's source; Forgejo, Mattermost and Keycloak are the world's own.
+apiVersion: v1
+kind: Namespace
+metadata: { name: neocloud }
+---
+# Managed Postgres: a database the company rents, outside the VM. Real time.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres, namespace: neocloud }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16.11-bookworm
+          env:
+            - { name: POSTGRES_USER, value: openfactory }
+            - { name: POSTGRES_DB, value: openfactory }
+            - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: postgres, key: password } } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pg }
+          ports: [{ containerPort: 5432 }]
+          readinessProbe: { exec: { command: [pg_isready, -U, openfactory] }, periodSeconds: 5 }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: neocloud }
+spec: { selector: { app: postgres }, ports: [{ port: 5432 }] }
+---
+# Object storage with R2's S3 API.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: storage, namespace: neocloud }
+spec:
+  serviceName: storage
+  replicas: 1
+  selector: { matchLabels: { app: storage } }
+  template:
+    metadata: { labels: { app: storage } }
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+          args: [server, /data]
+          env:
+            - { name: MINIO_ROOT_USER, valueFrom: { secretKeyRef: { name: storage, key: id } } }
+            - { name: MINIO_ROOT_PASSWORD, valueFrom: { secretKeyRef: { name: storage, key: secret } } }
+          ports: [{ containerPort: 9000 }]
+          readinessProbe: { httpGet: { path: /minio/health/ready, port: 9000 }, periodSeconds: 5 }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: storage, namespace: neocloud }
+spec: { selector: { app: storage }, ports: [{ port: 9000 }] }
+---
+# Cloudflare Workers (OpenWorld twins/workers): builds on push, serves the live storefront on 8788.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: workers, namespace: neocloud }
+spec:
+  serviceName: workers
+  replicas: 1
+  selector: { matchLabels: { app: workers } }
+  template:
+    metadata: { labels: { app: workers } }
+    spec:
+      containers:
+        - name: twin
+          image: node:22.21.1-bookworm
+          workingDir: /opt/twin
+          command: [sh, -c, "mkdir -p /opt/twin/src && cp /src/*.ts /opt/twin/src/ && cp /src/package.json /src/package-lock.json /opt/twin/ && npm ci --omit=dev --no-audit --no-fund && exec node --no-warnings src/main.ts --config /etc/twin/workers.json --port 8787"]
+          ports: [{ containerPort: 8787 }, { containerPort: 8788 }]
+          readinessProbe: { httpGet: { path: /builds, port: 8787 }, periodSeconds: 5 }
+          volumeMounts:
+            - { name: src, mountPath: /src }
+            - { name: config, mountPath: /etc/twin }
+            - { name: data, mountPath: /var/lib/twin-workers }
+      volumes:
+        - { name: src, configMap: { name: workers-src } }
+        - { name: config, secret: { secretName: workers } }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: workers, namespace: neocloud }
+spec: { selector: { app: workers }, ports: [{ name: api, port: 8787 }, { name: storefront, port: 8788 }] }
+---
+# The VM Small Parcel runs OpenFactory on: Docker and Docker Compose (the world laptop's image, so every container is
+# on world time). Its published ports: 8080 the app, 8081 the server (webhooks reach it here).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: vm, namespace: neocloud }
+spec:
+  serviceName: vm
+  replicas: 1
+  selector: { matchLabels: { app: vm } }
+  template:
+    metadata: { labels: { app: vm } }
+    spec:
+      hostname: ops-vm
+      imagePullSecrets: [{ name: PULL_SECRET }]
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: vm
+          image: IMAGE
+          securityContext: { privileged: true }
+          ports: [{ containerPort: 8080 }, { containerPort: 8081 }]
+          resources: { requests: { cpu: "1", memory: 2Gi }, limits: { memory: 12Gi } }
+          volumeMounts:
+            - { name: disk, mountPath: /var/lib/docker, subPath: docker }
+            - { name: disk, mountPath: /home/pat, subPath: home }
+            - { name: disk, mountPath: /var/lib/worldclock, subPath: worldclock }
+          readinessProbe: { exec: { command: [docker, info] }, periodSeconds: 10 }
+  volumeClaimTemplates:
+    - metadata: { name: disk }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 40Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vm, namespace: neocloud }
+spec: { selector: { app: vm }, ports: [{ name: web, port: 8080 }, { name: server, port: 8081 }] }

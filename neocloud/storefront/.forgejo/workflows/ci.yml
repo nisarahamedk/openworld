@@ -1,0 +1,9 @@
+name: ci
+on: [push]
+jobs:
+  test:
+    runs-on: docker
+    container: { image: "node:22-bookworm" }
+    steps:
+      - run: git clone -q "${GITHUB_SERVER_URL%%://*}://x-access-token:${{ github.token }}@${GITHUB_SERVER_URL#*://}/$GITHUB_REPOSITORY" . && git checkout -q "$GITHUB_SHA"
+      - run: node --test
