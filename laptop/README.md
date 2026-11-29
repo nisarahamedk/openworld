@@ -5,6 +5,8 @@ public names, the way a real laptop does. Every container its Docker starts runs
 
 - Docker's default runtime is `runsc-world`: gVisor with the Tesseract time-skipping patch
   ([engine/gvisor](../engine/gvisor)), in coordinated mode (`TESS_SKIP=coord`). A sandbox never skips on its own.
+- Each sandbox writes to its root filesystem on disk (`--overlay2=none`), not to gVisor's in-memory overlay, so
+  `docker cp` out of a container sees what was written inside it.
 - `tesscoord` runs beside Docker as a standing world. It finds every sandbox as it starts, keeps them all on one
   clock, and holds that clock (real speed) until the world asks it to run ahead.
 - `worldtime advance 168h` runs every container's clock 7 days ahead, as fast as they let it, then holds.
@@ -39,6 +41,16 @@ kubectl -n laptop exec laptop-0 -- worldtime advance 168h      # the world runs 
 |---|---|---|---|
 | Cloud container, 4 vCPU, Docker 29 | Postgres 16; a Node 22 service polling an HTTP peer outside the world every 15 min (5 s timeout, the peer answers in 0.3 s); a 1 s interval timer | 11 min | 0 of 672 |
 | The Fake Company's world laptop (ccx33) | Postgres 16; the same service polling Forgejo by its public HTTPS name (DNS, TLS, Cloudflare) | 4 min 37 s | 0 of 670 |
+
+| The world laptop, scene 1 (slopmachines 777cc46) | `openfactory up`: server, Postgres, egress proxy and an idle dev environment | 48 min | 0 |
+
+What sets the speed is how much work the world does per world-second, not the number of containers. Measured in a
+cloud container (Docker 29, 4 vCPU), per 6 world hours: Postgres alone 11 s (24 h in 43 s); Postgres plus a
+container that sleeps 5 s in a loop 12 s (about 3 ms per wake); Postgres plus a client that opens a connection and
+runs one query every 5 s 57 s (about 13 ms per round, and the 50 ms TCP quiet guard is not the cost: 5 ms gave 61 s).
+OpenFactory's server reads its due work from Postgres every 5 s (its waker), so 7 days are about 121,000 rounds:
+the 48 minutes above. The engine is not the bottleneck; a server that waits for its next due time instead of polling
+would run the same week in a few minutes.
 
 Found on the way, and fixed in the patch:
 - DNS: a datagram out now holds the clock until it is answered. A resolver sends A and AAAA queries on one socket,

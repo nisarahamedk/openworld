@@ -3,5 +3,8 @@
 # (the clock file), and the coordinator (tesscoord, started by entrypoint.sh) moves it with the rest of the world.
 # --network=host: gVisor uses the container's own network namespace (Docker's bridge), so it counts every TCP
 # connection that waits on a peer outside the world. --host-uds=all: containers may use Docker's socket.
+# --overlay2=none: a container's writes go to its root filesystem on disk, not to gVisor's private in-memory overlay,
+# so Docker's archive API (`docker cp`, which OpenFactory uses to save a harness's state folder) sees them, and a
+# big `npm install` costs disk, not the laptop's memory.
 export TESS_SKIP=coord TESS_SKEW_NS="$(cat /var/lib/worldclock/offset_ns 2>/dev/null || echo 0)"
-exec /opt/tess/runsc --network=host --host-uds=all "$@"
+exec /opt/tess/runsc --network=host --host-uds=all --overlay2=none "$@"
