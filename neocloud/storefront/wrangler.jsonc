@@ -1,0 +1,6 @@
+{
+  // Deployed by Workers Builds on each push to main.
+  "name": "storefront",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01"
+}
