@@ -18,7 +18,10 @@ function repo(): { dir: string; commit: (text: string) => string } {
   return {
     dir,
     commit: (text) => {
-      writeFileSync(join(dir, "src", "index.js"), `export default { fetch() { return new Response(${JSON.stringify(text)}); } };\n`);
+      // The entry imports a module beside it, as a Worker split over files does.
+      mkdirSync(join(dir, "src", "lib"), { recursive: true });
+      writeFileSync(join(dir, "src", "lib", "text.js"), `export const text = ${JSON.stringify(text)};\n`);
+      writeFileSync(join(dir, "src", "index.js"), `import { text } from "./lib/text.js";\nexport default { fetch() { return new Response(text); } };\n`);
       git("add", "-A");
       git("commit", "--quiet", "-m", text);
       return git("rev-parse", "HEAD");

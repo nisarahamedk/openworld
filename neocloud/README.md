@@ -9,7 +9,7 @@ Keycloak, each with its own org, team and realm.
 | `small-parcel/storefront` | Forgejo, CI in Forgejo Actions (`node --test`), `main` protected by green CI | the product repo |
 | `workers` | namespace `neocloud`, [twins/workers](../twins/workers) | Workers Builds and the live Worker (`workers.neocloud:8788`) |
 | `postgres` | namespace `neocloud`, real time | a managed Postgres |
-| `storage` | namespace `neocloud`, MinIO, real time | R2 |
+| `storage` | namespace `neocloud`, SeaweedFS (S3 API), real time | R2 |
 | `vm` | namespace `neocloud`, the world laptop's image: Docker and Compose on world time | the one VM the company runs its tools on |
 | team `small-parcel`, realm `small-parcel` | Mattermost, Keycloak | the company's chat and sign-in |
 

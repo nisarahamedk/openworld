@@ -36,7 +36,7 @@ kind: Service
 metadata: { name: postgres, namespace: neocloud }
 spec: { selector: { app: postgres }, ports: [{ port: 5432 }] }
 ---
-# Object storage with R2's S3 API.
+# Object storage with R2's S3 API (SeaweedFS; its one identity is in Secret storage, key s3.json).
 apiVersion: apps/v1
 kind: StatefulSet
 metadata: { name: storage, namespace: neocloud }
@@ -48,15 +48,16 @@ spec:
     metadata: { labels: { app: storage } }
     spec:
       containers:
-        - name: minio
-          image: minio/minio:RELEASE.2025-09-07T16-13-09Z
-          args: [server, /data]
-          env:
-            - { name: MINIO_ROOT_USER, valueFrom: { secretKeyRef: { name: storage, key: id } } }
-            - { name: MINIO_ROOT_PASSWORD, valueFrom: { secretKeyRef: { name: storage, key: secret } } }
+        - name: seaweedfs
+          image: chrislusf/seaweedfs:3.97
+          args: [server, -dir=/data, -s3, -s3.port=9000, -s3.config=/etc/s3/s3.json, -master.volumeSizeLimitMB=1024]
           ports: [{ containerPort: 9000 }]
-          readinessProbe: { httpGet: { path: /minio/health/ready, port: 9000 }, periodSeconds: 5 }
-          volumeMounts: [{ name: data, mountPath: /data }]
+          readinessProbe: { tcpSocket: { port: 9000 }, periodSeconds: 5 }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/s3 }
+      volumes:
+        - { name: config, secret: { secretName: storage, items: [{ key: s3.json, path: s3.json }] } }
   volumeClaimTemplates:
     - metadata: { name: data }
       spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }

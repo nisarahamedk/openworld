@@ -5,9 +5,9 @@
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { eventOf, type Build, type Forwarder } from "./events.ts";
 
@@ -54,8 +54,24 @@ export function wranglerOf(dir: string): { main: string; compatibilityDate: stri
   return { main: "src/index.js", compatibilityDate: "2026-01-01" };
 }
 
-/** workerd's config for one Worker: one ES module, one HTTP socket. */
-export function capnpOf(main: string, compatibilityDate: string, port: number): string {
+/** The ES modules a version ships, as Wrangler bundles them: every `.js`/`.mjs` beside the entry module, entry first. */
+export function modulesOf(src: string, main: string): string[] {
+  const root = join(src, dirname(main));
+  const all: string[] = [];
+  const walk = (d: string): void => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.m?js$/.test(e.name)) all.push(relative(root, p));
+    }
+  };
+  walk(root);
+  const entry = relative(dirname(main), main);
+  return [entry, ...all.filter((m) => m !== entry).sort()];
+}
+
+/** workerd's config for one Worker: its ES modules (the entry first), one HTTP socket. */
+export function capnpOf(modules: readonly string[], compatibilityDate: string, port: number): string {
   return [
     'using Workerd = import "/workerd/workerd.capnp";',
     "const config :Workerd.Config = (",
@@ -63,7 +79,7 @@ export function capnpOf(main: string, compatibilityDate: string, port: number): 
     `  sockets = [ (name = "http", address = "0.0.0.0:${String(port)}", http = (), service = "main") ],`,
     ");",
     "const worker :Workerd.Worker = (",
-    `  modules = [ (name = "worker", esModule = embed "${main}") ],`,
+    `  modules = [ ${modules.map((m) => `(name = "${m}", esModule = embed "modules/${m}")`).join(", ")} ],`,
     `  compatibilityDate = "${compatibilityDate}",`,
     ");",
     "",
@@ -144,8 +160,9 @@ export class Builds {
     const versionDir = join(this.o.dir, `${w.name}-live-${commit.slice(0, 12)}`);
     rmSync(versionDir, { recursive: true, force: true });
     mkdirSync(versionDir, { recursive: true });
-    writeFileSync(join(versionDir, "worker.js"), readFileSync(join(src, main)));
-    writeFileSync(join(versionDir, "config.capnp"), capnpOf("worker.js", compatibilityDate, w.port));
+    const modules = modulesOf(src, main);
+    for (const m of modules) cpSync(join(src, dirname(main), m), join(versionDir, "modules", m));
+    writeFileSync(join(versionDir, "config.capnp"), capnpOf(modules, compatibilityDate, w.port));
     // Check the version starts before it replaces the live one (a deploy that cannot start fails the build).
     await run(workerdBin(), ["compile", join(versionDir, "config.capnp")], { maxBuffer: 256 * 1024 * 1024, encoding: "buffer" });
     const old = this.live.get(w.name);

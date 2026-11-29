@@ -59,7 +59,11 @@ kubectl -n neocloud create configmap workers-src --dry-run=client -o yaml \
   $(for f in "$here"/../twins/workers/src/*.ts "$here"/../twins/workers/package.json "$here"/../twins/workers/package-lock.json; do printf -- '--from-file=%s ' "$f"; done) \
   | kubectl apply -f - >/dev/null
 kubectl -n neocloud get secret postgres >/dev/null 2>&1 || kubectl -n neocloud create secret generic postgres --from-literal=password="$(rnd)" >/dev/null
-kubectl -n neocloud get secret storage >/dev/null 2>&1 || kubectl -n neocloud create secret generic storage --from-literal=id=small-parcel --from-literal=secret="$(rnd)" >/dev/null
+if ! kubectl -n neocloud get secret storage >/dev/null 2>&1; then
+  sec=$(rnd)
+  kubectl -n neocloud create secret generic storage --from-literal=id=small-parcel --from-literal=secret="$sec" \
+    --from-literal=s3.json="$(jq -n --arg s "$sec" '{identities:[{name:"small-parcel",credentials:[{accessKey:"small-parcel",secretKey:$s}],actions:["Admin","Read","Write","List","Tagging"]}]}')" >/dev/null
+fi
 
 # Mattermost: the team and its people (mmctl local mode in the pod).
 mm() { kubectl -n company exec deploy/mattermost -- mmctl --local "$@"; }
