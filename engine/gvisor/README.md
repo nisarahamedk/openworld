@@ -41,7 +41,13 @@ yes. The code is proof-of-concept quality.
    API) that keep real time. Between sandboxes of one world, the coordinator
    also checks TCP bytes written minus bytes read. A UDP datagram out (a DNS
    query) holds the clock until an answer arrives, or for at most
-   `TESS_UDP_WAIT_MS` (default 2000) of host time.
+   `TESS_UDP_WAIT_MS` (default 2000) of host time. A write that answers what
+   the peer just sent (within `TESS_REPLY_MS`, default 100, of host time after
+   a read on that connection, with no skip between) may get no reply at all: a
+   websocket pong answering the peer's ping. It holds the clock for at most
+   `TESS_REPLY_WAIT_MS` (default 5000) of host time, so a chat server's
+   long-lived connection doesn't stop the world from skipping. A write after
+   a skip, or after that window, is a request and waits for its reply.
 6. **Quantum (optional).** Round skip targets up to a multiple of Q, so chatty
    timers (Redis's 10 per second, Python's 0.5 s server poll) share one
    wake-up. It is **adaptive**: while services are talking to each other,
@@ -72,6 +78,8 @@ Settings, as environment variables on `runsc`:
 | `TESS_FREEZE=1` | Keep world time across restore without skipping |
 | `TESS_NET_QUIET_MS` | Host time with no TCP byte before a skip (default 50) |
 | `TESS_UDP_WAIT_MS` | How long a datagram out may hold the clock for its answer (default 2000) |
+| `TESS_REPLY_MS` | A write this soon after a read on the same connection answers the peer (default 100) |
+| `TESS_REPLY_WAIT_MS` | How long such an answer may hold the clock (default 5000) |
 | `TESS_SKEW_NS` | Start this far ahead of real time |
 
 ## Results (2026-11-12, cloud container, 4 vCPU, no `/dev/kvm`, systrap platform)
@@ -86,6 +94,7 @@ Settings, as environment variables on `runsc`:
 | 3 | Checkpoint Postgres world at day 12, restore 3 times, change each (`tests/fork`) | Each fork resumes at day-12 world time. Each sees only its own new orders. All keep running and skipping independently. Image 49 MB |
 | 4 | 15 services all on port 8080, each in its own network namespace, joined by a bridge, called by name (`tests/netns`) | 15/15 reachable. One day skipped in about **10 s**, Q = 60 s |
 | 5 | Two sandboxes, one clock: hourly calls between them for 30 days, 2 s client timeout (`tests/twoworld`) | 720/720 OK, 0 timeouts, clocks within 2 ms. **4 s** of host time. With the in-flight check turned off (`-ignore-inflight`), 2 false timeouts: the hazard is real and the byte count fixes it |
+| 6 | A peer outside the world pings every 10 s and the sandbox answers each ping, while it sleeps a day (`tests/websocket`, 2026-11-30) | The day passes in **5.2 s** of host time (the build before `TESS_REPLY_*` never skipped: stopped at 60 s). A request sent right after a read, answered after 1 s, and one sent after a skip, answered after 8 s, both beat their 30 s timeout. Test 5 still 720/720, 0 timeouts (75 s of host time on this 4 vCPU container, the same as the build before) |
 
 ### Speed: where the time goes
 
@@ -112,6 +121,10 @@ app does.
 - **In-flight bytes inside one sandbox.** Bytes are counted only at host TCP
   sockets (`--network=host`). Traffic inside one sandbox's own network stack
   relies on the grace period. The netstack could count queued segments instead.
+- **An answer that is really a request.** A request written within
+  `TESS_REPLY_MS` of a read on the same connection (the next request on a
+  kept-alive connection) holds the clock for only `TESS_REPLY_WAIT_MS`. A peer
+  slower than that can see the client's timeout fire early.
 - **Restore needs root mode** (`runsc restore` refuses `--rootless`). Forks
   start skipping as soon as they are restored. A "restore paused" option would
   let all forks start at exactly the same world time.
@@ -131,6 +144,7 @@ TESS_SKIP=1 out/runsc --rootless --network=none do python3 $PWD/tests/basic/cron
   out/runsc --rootless --network=none do /bin/sh $PWD/tests/world/world.sh $PWD/../../twins/adyen
 DEV=$PWD/out tests/twoworld/run.sh           # two sandboxes + tesscoord
 DEV=$PWD/out tests/fork/run.sh               # needs root mode for restore
+DEV=$PWD/out tests/websocket/run.sh          # a pinging peer outside the world
 ```
 
 Medusa: `npx create-medusa-app@latest medusa --skip-db --no-browser --use-npm`,

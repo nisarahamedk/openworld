@@ -12,10 +12,10 @@ index 49b022896..b179e822e 100644
  	// this is a no-op.
 diff --git a/pkg/sentry/kernel/tesseract.go b/pkg/sentry/kernel/tesseract.go
 new file mode 100644
-index 000000000..5aae2979b
+index 000000000..1dd822733
 --- /dev/null
 +++ b/pkg/sentry/kernel/tesseract.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,342 @@
 +// Copyright 2026 The gVisor Authors.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -45,6 +45,8 @@ index 000000000..5aae2979b
 +//   TESS_POLL_US    idle check interval (default 200)
 +//   TESS_NET_QUIET_MS host time with no TCP byte before a skip (default 50)
 +//   TESS_UDP_WAIT_MS how long a datagram out may hold the clock for its answer (default 2000)
++//   TESS_REPLY_MS   a write this soon after a read on the same connection answers the peer (default 100)
++//   TESS_REPLY_WAIT_MS how long such an answer may hold the clock (default 5000)
 +//   TESS_SKEW_NS    start this far ahead (a sandbox joining a skipped world)
 +
 +import (
@@ -82,12 +84,40 @@ index 000000000..5aae2979b
 +
 +var tessUDPWait = time.Duration(envInt("TESS_UDP_WAIT_MS", 2000)) * time.Millisecond
 +
++// TessReplyAwaiting counts outbound TCP connections whose last write answered
++// what the peer had just sent: written within TESS_REPLY_MS (default 100) of
++// host time after a read on the same connection, with no skip between. A
++// websocket pong is one: the peer never answers it, and counting it as a
++// request would hold the clock until the peer's next ping. Such a write may
++// still be a request (the next one on a kept-alive connection), so it holds
++// the clock for TESS_REPLY_WAIT_MS (default 5000) of host time after the last
++// such write. A write after a skip, or after the window, waits in full.
++var TessReplyAwaiting atomicbitops.Int64
++
++// TessLastReplyNs is the host time (ns) of the last write that answered a read.
++var TessLastReplyNs atomicbitops.Int64
++
++var tessReplyWindow = envInt("TESS_REPLY_MS", 100) * int64(time.Millisecond)
++var tessReplyWait = time.Duration(envInt("TESS_REPLY_WAIT_MS", 5000)) * time.Millisecond
++
++// TessReplyWindowNs is TESS_REPLY_MS in ns.
++func TessReplyWindowNs() int64 { return tessReplyWindow }
++
++// TessSkips is how many skips this sandbox has made: a write after a skip
++// answers nothing the peer sent, however little host time passed.
++func TessSkips() int64 { return tessSkipGen.Load() }
++
 +// TessAwaitingNow is how many connections wait on a peer now: outbound TCP
-+// connections, plus UDP sockets whose query is recent enough to be answered.
++// connections, plus UDP sockets whose query is recent enough to be answered,
++// plus connections whose answer to the peer is recent enough to get a reply.
 +func TessAwaitingNow() int64 {
 +	n := TessAwaiting.Load()
-+	if u := TessUDPAwaiting.Load(); u > 0 && time.Now().UnixNano()-TessLastUDPSendNs.Load() < int64(tessUDPWait) {
++	now := time.Now().UnixNano()
++	if u := TessUDPAwaiting.Load(); u > 0 && now-TessLastUDPSendNs.Load() < int64(tessUDPWait) {
 +		n += u
++	}
++	if r := TessReplyAwaiting.Load(); r > 0 && now-TessLastReplyNs.Load() < int64(tessReplyWait) {
++		n += r
 +	}
 +	return n
 +}
@@ -511,7 +541,7 @@ index 38771e634..a9c58f47c 100644
 +	}
 +}
 diff --git a/pkg/sentry/socket/hostinet/socket.go b/pkg/sentry/socket/hostinet/socket.go
-index c860e6a52..2045cf9c7 100644
+index c860e6a52..87085d1a3 100644
 --- a/pkg/sentry/socket/hostinet/socket.go
 +++ b/pkg/sentry/socket/hostinet/socket.go
 @@ -16,6 +16,7 @@ package hostinet
@@ -522,11 +552,10 @@ index c860e6a52..2045cf9c7 100644
  
  	"golang.org/x/sys/unix"
  	"gvisor.dev/gvisor/pkg/abi/linux"
-@@ -114,6 +115,14 @@ type Socket struct {
+@@ -117,6 +118,21 @@ type Socket struct {
+ 	protocol int            // Read-only.
+ 	queue    waiter.Queue
  
- 	family   int            // Read-only.
- 	stype    linux.SockType // Read-only.
-+
 +	// Tesseract: tessOut is set once the socket connects out; tessAwait while
 +	// it waits on its peer (kernel.TessAwaiting counts these).
 +	tessOut   atomicbitops.Bool `state:"nosave"`
@@ -534,18 +563,27 @@ index c860e6a52..2045cf9c7 100644
 +	// tessUDPOut counts datagrams sent and not yet answered (a resolver sends
 +	// its A and AAAA queries on one socket).
 +	tessUDPOut atomicbitops.Int32 `state:"nosave"`
- 	protocol int            // Read-only.
- 	queue    waiter.Queue
- 
-@@ -190,6 +199,7 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
++	// tessReply is set while the socket's last write answered what the peer
++	// had just sent (a websocket pong): it waits only for a short while
++	// (kernel.TessReplyAwaiting counts these). tessRxNs and tessRxGen are the
++	// host time and the skip count at the socket's last read.
++	tessReply atomicbitops.Bool  `state:"nosave"`
++	tessRxNs  atomicbitops.Int64 `state:"nosave"`
++	tessRxGen atomicbitops.Int64 `state:"nosave"`
++
+ 	// If persistentEventMask is non-zero, persistentEntry is a no-op waiter
+ 	// that is registered in queue for all events in persistentEventMask.
+ 	// Mutations to persistentEventMask and persistentEntry are serialized by
+@@ -190,6 +206,8 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
  
  // Release implements vfs.FileDescriptionImpl.Release.
  func (s *Socket) Release(ctx context.Context) {
 +	s.tessSetAwait(false)
++	s.tessSetReply(false)
  	kernel.KernelFromContext(ctx).DeleteSocket(&s.vfsfd)
  	if s.fd < 0 {
  		return
-@@ -231,6 +241,7 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
+@@ -231,6 +249,7 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
  	reader := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
  	defer hostfd.PutReadWriterAt(reader)
  	n, err := dst.CopyOutFrom(ctx, reader)
@@ -553,7 +591,7 @@ index c860e6a52..2045cf9c7 100644
  	return int64(n), err
  }
  
-@@ -269,6 +280,7 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
+@@ -269,6 +288,7 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
  	writer := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
  	defer hostfd.PutReadWriterAt(writer)
  	n, err := src.CopyInTo(ctx, writer)
@@ -561,7 +599,7 @@ index c860e6a52..2045cf9c7 100644
  	return int64(n), err
  }
  
-@@ -428,7 +440,14 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
+@@ -428,7 +448,14 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
  		sockaddr = sockaddr[:sizeofSockaddr]
  	}
  
@@ -576,7 +614,7 @@ index c860e6a52..2045cf9c7 100644
  	if errno == 0 {
  		return nil
  	}
-@@ -720,9 +739,76 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
+@@ -720,9 +747,109 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
  	if err != nil {
  		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
  	}
@@ -604,10 +642,29 @@ index c860e6a52..2045cf9c7 100644
 +	if s.tessCounted() {
 +		kernel.TessNetTx.Add(uint64(n))
 +		kernel.TessLastNetNs.Store(time.Now().UnixNano())
-+		if s.tessOut.Load() {
-+			s.tessSetAwait(true)
++		if !s.tessOut.Load() {
++			return
 +		}
++		if s.tessAnswers() {
++			// The write answers bytes the peer sent a moment ago, with no
++			// skip between: a pong, an ack. Nothing may come back, so it
++			// holds the clock only for TESS_REPLY_WAIT_MS.
++			kernel.TessLastReplyNs.Store(time.Now().UnixNano())
++			if !s.tessAwait.Load() {
++				s.tessSetReply(true)
++			}
++			return
++		}
++		s.tessSetReply(false)
++		s.tessSetAwait(true)
 +	}
++}
++
++// tessAnswers reports whether a write now follows the socket's last read
++// within TESS_REPLY_MS of host time, with no skip since that read.
++func (s *Socket) tessAnswers() bool {
++	rx := s.tessRxNs.Load()
++	return rx != 0 && s.tessRxGen.Load() == kernel.TessSkips() && time.Now().UnixNano()-rx < kernel.TessReplyWindowNs()
 +}
 +
 +func (s *Socket) countRx(n int64) {
@@ -622,9 +679,13 @@ index c860e6a52..2045cf9c7 100644
 +		return
 +	}
 +	if s.tessCounted() {
++		now := time.Now().UnixNano()
 +		kernel.TessNetRx.Add(uint64(n))
-+		kernel.TessLastNetNs.Store(time.Now().UnixNano())
++		kernel.TessLastNetNs.Store(now)
++		s.tessRxNs.Store(now)
++		s.tessRxGen.Store(kernel.TessSkips())
 +		s.tessSetAwait(false)
++		s.tessSetReply(false)
 +	}
 +}
 +
@@ -650,10 +711,20 @@ index c860e6a52..2045cf9c7 100644
 +	}
 +}
 +
++func (s *Socket) tessSetReply(v bool) {
++	if s.tessReply.CompareAndSwap(!v, v) {
++		if v {
++			kernel.TessReplyAwaiting.Add(1)
++		} else {
++			kernel.TessReplyAwaiting.Add(-1)
++		}
++	}
++}
++
  func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) socket.ControlMessages {
  	controlMessages := socket.ControlMessages{}
  	for _, unixCmsg := range unixControlMessages {
-@@ -927,6 +1013,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
+@@ -927,6 +1054,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
  		}
  	}
  
