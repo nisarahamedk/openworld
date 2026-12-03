@@ -52,29 +52,6 @@ const IncidentListSchema = z.union([
 const IncidentAlertsSchema = z.object({ items: z.array(AlertSchema) }).passthrough();
 const ObjectResponseSchema = z.record(z.string(), z.unknown());
 
-const SignozRuleSchema = z.object({
-  id: z.union([z.string(), z.number()]).optional(),
-  alert: z.string().optional(),
-  name: z.string().optional(),
-  state: z.string().optional(),
-  severity: z.string().optional(),
-  createAt: z.string().optional(),
-  updateAt: z.string().optional(),
-  createdAt: z.string().optional(),
-  updatedAt: z.string().optional(),
-  description: z.string().optional(),
-}).passthrough();
-
-const SignozRuleListSchema = z.object({
-  data: z.object({ rules: z.array(SignozRuleSchema) }).passthrough(),
-}).passthrough();
-
-const SignozCreateResponseSchema = z.object({
-  status: z.string().optional(),
-  data: z.union([SignozRuleSchema, z.array(SignozRuleSchema)]).optional(),
-  error: z.union([z.string(), z.object({ message: z.string().optional() }).passthrough()]).optional(),
-}).passthrough();
-
 export const ListAlertsInputSchema = z.object({
   status: AlertStatusSchema.optional(),
   source: z.string().trim().min(1).optional(),
@@ -95,21 +72,6 @@ export const GetIncidentInputSchema = z.object({
   incident_id: z.string().uuid(),
 }).strict();
 
-export const ListRulesInputSchema = z.object({
-  name: z.string().trim().min(1).optional(),
-  limit: z.number().int().min(1).max(100).default(50),
-}).strict();
-
-export const CreateRuleInputSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  condition: z.object({
-    filter: z.string().trim().min(1).max(4096),
-    threshold: z.number().positive(),
-    op: z.enum(["above", "below"]).default("above"),
-  }).strict(),
-  severity: z.enum(["critical", "high", "warning", "info", "low"]),
-}).strict();
-
 export const CommentIncidentInputSchema = z.object({
   incident_id: z.string().uuid(),
   comment: z.string().trim().min(1).max(4000),
@@ -119,14 +81,10 @@ export type KeepConfig = {
   keepUrl: string;
   keepApiKey: string;
   keepUiUrl: string;
-  signozUrl: string;
-  signozApiKey: string;
-  signozUiUrl: string;
 };
 
 type Alert = z.output<typeof AlertSchema>;
 type Incident = z.output<typeof IncidentSchema>;
-type SignozRule = z.output<typeof SignozRuleSchema>;
 type Fetcher = typeof fetch;
 
 function parseResponseBody(text: string): unknown {
@@ -181,25 +139,8 @@ function summarizeIncident(incident: Incident, uiUrl: string) {
   };
 }
 
-function ruleName(rule: SignozRule): string {
-  return rule.alert ?? rule.name ?? String(rule.id ?? "Unnamed rule");
-}
-
-function summarizeRule(rule: SignozRule, uiUrl: string) {
-  return {
-    id: rule.id ?? null,
-    name: ruleName(rule),
-    status: rule.state ?? "unknown",
-    severity: rule.severity ?? null,
-    time: rule.updateAt ?? rule.updatedAt ?? rule.createAt ?? rule.createdAt ?? null,
-    description: rule.description ?? null,
-    url: uiUrl,
-  };
-}
-
 export class KeepClient {
   private readonly keepUrl: string;
-  private readonly signozUrl: string;
   private readonly config: KeepConfig;
   private readonly request: Fetcher;
 
@@ -210,7 +151,6 @@ export class KeepClient {
     this.config = config;
     this.request = request;
     this.keepUrl = cleanBase(config.keepUrl);
-    this.signozUrl = cleanBase(config.signozUrl);
   }
 
   private async get<T>(base: string, path: string, keyHeader: string, key: string, schema: z.ZodType<T>, params?: URLSearchParams): Promise<T> {
@@ -292,87 +232,6 @@ export class KeepClient {
     };
   }
 
-  async listRules(rawInput: unknown) {
-    const input = ListRulesInputSchema.parse(rawInput);
-    const response = await this.get(this.signozUrl, "/api/v3/rules", "SIGNOZ-API-KEY", this.config.signozApiKey, SignozRuleListSchema);
-    const rules = newestFirst(response.data.rules, (rule) => rule.updateAt ?? rule.updatedAt ?? rule.createAt ?? rule.createdAt)
-      .filter((rule) => input.name === undefined || ruleName(rule).toLocaleLowerCase().includes(input.name.toLocaleLowerCase()))
-      .slice(0, input.limit);
-    return { rules: rules.map((rule) => summarizeRule(rule, this.config.signozUiUrl)), count: rules.length };
-  }
-
-  async createRule(rawInput: unknown) {
-    const input = CreateRuleInputSchema.parse(rawInput);
-    const body = {
-      alert: input.name,
-      alertType: "TRACES_BASED_ALERT",
-      ruleType: "threshold_rule",
-      schemaVersion: "v2alpha1",
-      description: input.condition.filter,
-      evaluation: { kind: "rolling", spec: { evalWindow: "5m", frequency: "1m" } },
-      condition: {
-        compositeQuery: {
-          queryType: "builder",
-          panelType: "graph",
-          queries: [{
-            type: "builder_query",
-            spec: {
-              name: "A",
-              signal: "traces",
-              stepInterval: 60,
-              aggregations: [{ expression: "count()" }],
-              filter: { expression: input.condition.filter },
-              groupBy: [
-                { name: "service.name", fieldContext: "resource" },
-                { name: "deployment.environment.name", fieldContext: "resource" },
-              ],
-            },
-          }],
-        },
-        selectedQueryName: "A",
-        thresholds: {
-          kind: "basic",
-          spec: [{
-            name: input.severity,
-            target: input.condition.threshold,
-            matchType: "at_least_once",
-            op: input.condition.op,
-            channels: ["keep"],
-          }],
-        },
-      },
-      labels: { team: "platform" },
-      annotations: {
-        summary: input.name,
-        description: input.condition.filter,
-      },
-      notificationSettings: {
-        groupBy: ["service.name", "deployment.environment.name"],
-        usePolicy: false,
-        renotify: { enabled: true, interval: "30m", alertStates: ["firing"] },
-      },
-    };
-    const response = await this.send(
-      this.signozUrl,
-      "/api/v2/rules",
-      "POST",
-      "SIGNOZ-API-KEY",
-      this.config.signozApiKey,
-      body,
-      SignozCreateResponseSchema,
-    );
-    if (response.status === "error") throw new Error("SigNoz rejected the alert rule");
-    const created = Array.isArray(response.data) ? response.data[0] : response.data;
-    return {
-      id: created?.id ?? null,
-      name: created ? ruleName(created) : input.name,
-      status: created?.state ?? "created",
-      severity: input.severity,
-      time: created?.createAt ?? created?.createdAt ?? null,
-      url: this.config.signozUiUrl,
-    };
-  }
-
   async commentIncident(rawInput: unknown) {
     const input = CommentIncidentInputSchema.parse(rawInput);
     const incident = await this.get(this.keepUrl, `/incidents/${encodeURIComponent(input.incident_id)}`, "X-API-KEY", this.config.keepApiKey, IncidentSchema);
@@ -428,15 +287,6 @@ export function registerKeepTools(server: McpServer, client: KeepClient): void {
     inputSchema: GetIncidentInputSchema.shape,
     annotations: readOnly,
   }, async (input) => invoke(() => client.getIncident(GetIncidentInputSchema.parse(input))));
-  server.registerTool("list_rules", {
-    description: "List SigNoz alert rules. The world's Stop-when alerts live in SigNoz and are forwarded into Keep.",
-    inputSchema: ListRulesInputSchema.shape,
-    annotations: readOnly,
-  }, async (input) => invoke(() => client.listRules(ListRulesInputSchema.parse(input))));
-  server.registerTool("create_rule", {
-    description: "Create a SigNoz trace threshold alert rule that routes firing alerts to Keep.",
-    inputSchema: CreateRuleInputSchema.shape,
-  }, async (input) => invoke(() => client.createRule(CreateRuleInputSchema.parse(input))));
   server.registerTool("comment_incident", {
     description: "Add a comment to a Keep incident without changing its current status.",
     inputSchema: CommentIncidentInputSchema.shape,

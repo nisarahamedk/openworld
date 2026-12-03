@@ -8,9 +8,6 @@ const EnvironmentSchema = z.object({
   KEEP_URL: z.string().url(),
   KEEP_API_KEY: z.string().min(1),
   KEEP_UI_URL: z.string().url(),
-  SIGNOZ_URL: z.string().url(),
-  SIGNOZ_API_KEY: z.string().min(1),
-  SIGNOZ_UI_URL: z.string().url(),
   PORT: z.coerce.number().int().min(1).max(65535).default(8000),
 });
 
@@ -19,9 +16,6 @@ const config: KeepConfig = {
   keepUrl: env.KEEP_URL,
   keepApiKey: env.KEEP_API_KEY,
   keepUiUrl: env.KEEP_UI_URL.replace(/\/+$/, ""),
-  signozUrl: env.SIGNOZ_URL,
-  signozApiKey: env.SIGNOZ_API_KEY,
-  signozUiUrl: env.SIGNOZ_UI_URL.replace(/\/+$/, ""),
 };
 const client = new KeepClient(config);
 

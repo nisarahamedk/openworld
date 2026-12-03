@@ -1,0 +1,21 @@
+{
+  "name": "@openworld/mcp-mailpit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only stateless MCP tools for Mailpit email messages",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node --no-warnings src/main.ts",
+    "test": "node --no-warnings --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}

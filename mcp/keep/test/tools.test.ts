@@ -3,13 +3,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { test } from "node:test";
 import {
   CommentIncidentInputSchema,
-  CreateRuleInputSchema,
   GetAlertInputSchema,
   GetIncidentInputSchema,
   KeepClient,
   ListAlertsInputSchema,
   ListIncidentsInputSchema,
-  ListRulesInputSchema,
   type KeepConfig,
 } from "../src/tools.ts";
 
@@ -23,7 +21,7 @@ const alerts = [
     severity: "critical",
     lastReceived: "2026-12-03T12:00:00.000Z",
     fingerprint: "checkout-fp",
-    source: ["SigNoz"],
+    source: ["otel"],
     service: "checkout",
   },
   {
@@ -33,7 +31,7 @@ const alerts = [
     severity: "warning",
     lastReceived: "2026-12-02T12:00:00.000Z",
     fingerprint: "cart-fp",
-    source: ["SigNoz"],
+    source: ["otel"],
     service: "cart",
   },
 ];
@@ -81,9 +79,6 @@ function config(url: string): KeepConfig {
     keepUrl: `${url}/v2`,
     keepApiKey: "keep-test-key",
     keepUiUrl: "https://keep.example.test",
-    signozUrl: url,
-    signozApiKey: "signoz-test-key",
-    signozUiUrl: "https://signoz.example.test",
   };
 }
 
@@ -93,10 +88,6 @@ function keepFake(): Promise<{ url: string; close: () => Promise<void>; posted: 
     const requestUrl = new URL(request.url ?? "/", "http://localhost");
     if (request.headers["x-api-key"] !== "keep-test-key" && requestUrl.pathname.startsWith("/v2/")) {
       sendJson(response, { detail: "Unauthorized" }, 401);
-      return;
-    }
-    if (request.headers["signoz-api-key"] !== "signoz-test-key" && requestUrl.pathname.startsWith("/api/")) {
-      sendJson(response, { error: "Unauthorized" }, 401);
       return;
     }
     if (request.method === "GET" && requestUrl.pathname === "/v2/alerts") {
@@ -124,18 +115,6 @@ function keepFake(): Promise<{ url: string; close: () => Promise<void>; posted: 
       sendJson(response, { id: "comment-1", comment: "Added" });
       return;
     }
-    if (request.method === "GET" && requestUrl.pathname === "/api/v3/rules") {
-      sendJson(response, { status: "success", data: { rules: [
-        { id: "rule-old", alert: "Cart error spike", state: "inactive", createAt: "2026-12-01T00:00:00.000Z" },
-        { id: "rule-new", alert: "Shop error spike", state: "firing", createAt: "2026-12-03T00:00:00.000Z" },
-      ] } });
-      return;
-    }
-    if (request.method === "POST" && requestUrl.pathname === "/api/v2/rules") {
-      posted.set("rule", await readJson(request));
-      sendJson(response, { status: "success", data: { id: "rule-created", alert: "Orders error spike", state: "active", createAt: "2026-12-03T13:00:00.000Z" } });
-      return;
-    }
     sendJson(response, { detail: `Unexpected ${request.method} ${requestUrl.pathname}` }, 404);
   }).then((server) => ({ ...server, posted }));
 }
@@ -144,7 +123,7 @@ test("list_alerts filters Keep results and sorts newest first", async () => {
   const upstream = await keepFake();
   try {
     const client = new KeepClient(config(upstream.url));
-    const result = await client.listAlerts({ status: "firing", source: "signoz", name: "checkout", limit: 10 });
+    const result = await client.listAlerts({ status: "firing", source: "otel", name: "checkout", limit: 10 });
     assert.equal(result.count, 1);
     assert.equal(result.alerts[0]?.title, "Checkout error spike");
     assert.equal(result.alerts[0]?.url, "https://keep.example.test/alerts/feed?fingerprint=checkout-fp");
@@ -187,35 +166,6 @@ test("get_incident includes linked alerts", async () => {
   }
 });
 
-test("list_rules reads actual SigNoz alert rules newest first", async () => {
-  const upstream = await keepFake();
-  try {
-    const result = await new KeepClient(config(upstream.url)).listRules({ limit: 10 });
-    assert.equal(result.rules[0]?.name, "Shop error spike");
-    assert.equal(result.rules[0]?.status, "firing");
-  } finally {
-    await upstream.close();
-  }
-});
-
-test("create_rule creates a SigNoz trace threshold rule that routes to Keep", async () => {
-  const upstream = await keepFake();
-  try {
-    const result = await new KeepClient(config(upstream.url)).createRule({
-      name: "Orders error spike",
-      condition: { filter: "hasError = true", threshold: 7, op: "above" },
-      severity: "critical",
-    });
-    const body = upstream.posted.get("rule");
-    assert.equal(result.id, "rule-created");
-    assert.equal(result.url, "https://signoz.example.test");
-    assert.equal(typeof body, "object");
-    assert.equal(JSON.stringify(body).includes('"channels":["keep"]'), true);
-  } finally {
-    await upstream.close();
-  }
-});
-
 test("comment_incident keeps the current Keep status in the comment request", async () => {
   const upstream = await keepFake();
   try {
@@ -227,7 +177,7 @@ test("comment_incident keeps the current Keep status in the comment request", as
   }
 });
 
-test("Keep and SigNoz upstream errors are clear tool errors", async () => {
+test("Keep upstream errors are clear tool errors", async () => {
   const upstream = await fakeServer((request, response) => {
     const requestUrl = new URL(request.url ?? "/", "http://localhost");
     sendJson(response, { detail: "failed" }, requestUrl.pathname === "/v2/alerts" ? 401 : 500);
@@ -235,7 +185,7 @@ test("Keep and SigNoz upstream errors are clear tool errors", async () => {
   try {
     const client = new KeepClient(config(upstream.url));
     await assert.rejects(client.listAlerts({}), /HTTP 401/);
-    await assert.rejects(client.listRules({}), /HTTP 500/);
+    await assert.rejects(client.listIncidents({}), /HTTP 500/);
   } finally {
     await upstream.close();
   }
@@ -246,7 +196,5 @@ test("all Keep tool inputs reject invalid values before making requests", () => 
   assert.throws(() => GetAlertInputSchema.parse({ fingerprint: "" }));
   assert.throws(() => ListIncidentsInputSchema.parse({ limit: 101 }));
   assert.throws(() => GetIncidentInputSchema.parse({ incident_id: "bad-id" }));
-  assert.throws(() => ListRulesInputSchema.parse({ name: " " }));
-  assert.throws(() => CreateRuleInputSchema.parse({ name: "rule", condition: { filter: "", threshold: 0 }, severity: "critical" }));
   assert.throws(() => CommentIncidentInputSchema.parse({ incident_id: incidentId, comment: " " }));
 });

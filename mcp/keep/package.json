@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Stateless MCP tools for Keep alerts, incidents, and SigNoz stop-when rules",
+  "description": "Stateless MCP tools for Keep alerts and incidents",
   "engines": { "node": ">=22.18" },
   "scripts": {
     "start": "node --no-warnings src/main.ts",
