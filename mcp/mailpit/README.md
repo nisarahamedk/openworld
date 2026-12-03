@@ -10,8 +10,8 @@ Small stateless MCP server for reading captured Mailpit messages. Both tools are
 
 When `to` is provided to `list_messages`, it is combined with `query` as a Mailpit `to:<address>` search term. An absent
 search uses `GET /api/v1/messages`; a search uses `GET /api/v1/search`. Message details use `GET /api/v1/message/{ID}`.
-Mailpit returns list and search results newest first. These calls are read-only, although Mailpit marks a message as read
-when its detail endpoint is fetched.
+Mailpit returns list and search results newest first. These calls leave the mailbox as it was: Mailpit marks a message read when its detail is fetched,
+so `read_message` sets a message that was unread back to unread.
 
 ## Environment
 

@@ -16,6 +16,7 @@ const MessageSummarySchema = z.object({
   Subject: z.string().nullable().optional(),
   Created: z.string().nullable().optional(),
   Attachments: z.number().int().nonnegative().optional(),
+  Read: z.boolean().optional(),
 }).passthrough();
 
 const MessageListSchema = z.object({
@@ -181,9 +182,25 @@ export class MailpitClient {
     };
   }
 
+  /** Mailpit marks a message read when its detail is fetched; this tool is read-only, so an unread message stays unread. */
+  private async setUnread(id: string): Promise<void> {
+    const response = await this.request(new URL(`${this.apiUrl}/api/v1/messages`), {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        ...(this.authorization === undefined ? {} : { authorization: this.authorization }),
+      },
+      body: JSON.stringify({ IDs: [id], Read: false }),
+    });
+    if (!response.ok) throw new Error(`Mailpit API PUT /api/v1/messages returned HTTP ${response.status}`);
+  }
+
   async readMessage(rawInput: unknown) {
     const input = ReadMessageInputSchema.parse(rawInput);
+    const recent = await this.get("/api/v1/messages", MessageListSchema, new URLSearchParams({ start: "0", limit: "1000" }));
+    const wasUnread = recent.messages.some((m) => m.ID === input.id && m.Read === false);
     const message = await this.get(`/api/v1/message/${encodeURIComponent(input.id)}`, MessageSchema);
+    if (wasUnread) await this.setUnread(input.id);
     return {
       id: message.ID ?? input.id,
       from: formatAddress(message.From),

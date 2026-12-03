@@ -18,6 +18,7 @@ const summaryMessages = [
     Subject: "Order received",
     Created: "2026-12-03T12:00:00.000Z",
     Attachments: 1,
+    Read: false,
   },
   {
     ID: "older-message",
@@ -26,6 +27,7 @@ const summaryMessages = [
     Subject: "Earlier update",
     Created: "2026-12-03T11:00:00.000Z",
     Attachments: 0,
+    Read: true,
   },
 ];
 
@@ -78,6 +80,10 @@ function mailpitFake(): Promise<{ url: string; close: () => Promise<void>; reque
       });
       return;
     }
+    if (request.method === "PUT" && requestUrl.pathname === "/api/v1/messages") {
+      sendJson(response, "ok");
+      return;
+    }
     if (request.method === "GET" && requestUrl.pathname === `/api/v1/message/${messageId}`) {
       sendJson(response, {
         ID: messageId,
@@ -128,7 +134,8 @@ test("read_message returns the documented fields and a short HTML text extract",
   const upstream = await mailpitFake();
   try {
     const result = await new MailpitClient(config(upstream.url)).readMessage({ id: messageId });
-    assert.equal(upstream.requests[0]?.pathname, `/api/v1/message/${messageId}`);
+    assert.equal(upstream.requests[1]?.pathname, `/api/v1/message/${messageId}`);
+    assert.equal(upstream.requests[2]?.pathname, "/api/v1/messages", "an unread message is set back to unread");
     assert.equal(result.from, "Mail Robot <robot@example.test>");
     assert.deepEqual(result.to, ["Alice <alice@example.test>", "orders@example.test"]);
     assert.equal(result.subject, "Order received");
